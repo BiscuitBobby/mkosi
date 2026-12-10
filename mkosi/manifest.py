@@ -3,6 +3,8 @@
 import dataclasses
 import datetime
 import json
+import logging
+import re
 import subprocess
 import textwrap
 from typing import IO, Any, Optional
@@ -30,6 +32,12 @@ class PackageManifest:
     version: str
     architecture: str
     size: int
+    hash: Optional[str] = None
+    dependencies: Optional[list[str]] = None
+    pre_dependencies: Optional[list[str]] = None
+    homepage: Optional[str] = None
+    maintainer: Optional[str] = None
+    licenses: Optional[list[str]] = None
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -70,6 +78,75 @@ class Manifest:
         init=False, default_factory=lambda: datetime.datetime.now().replace(microsecond=0)
     )
 
+    def _get_deb_package_licenses(self, name: str) -> list[str]:
+        root = self.context.root.resolve()
+        copyright_file = root / "usr/share/doc" / name.partition(":")[0] / "copyright"
+        try:
+            x = copyright_file.resolve(strict=True)
+            x.relative_to(root)
+            package_copyright = x.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ValueError):
+            return []
+
+        try:
+            from debian.copyright import Copyright, NotMachineReadableError
+
+            try:
+                copyright = Copyright(package_copyright.splitlines())
+                licenses: set[str] = set()
+                for paragraph in copyright.all_paragraphs():
+                    synopsis = getattr(paragraph.license, "synopsis", None)
+                    if isinstance(synopsis, str) and synopsis.strip():
+                        licenses.add(synopsis.strip())
+                return sorted(licenses)
+            except (ValueError, NotMachineReadableError) as e:
+                logging.warning("Unable to parse copyright file for %s: %s", name, e)
+
+        except ImportError:
+            pass
+
+        # We need to grep for the license information if the copyright file is not machine readable format
+        return sorted(
+            {
+                license.strip()
+                for license in re.findall(r"^License:[ \t]*(.+)$", package_copyright, re.MULTILINE)
+            }
+        )
+
+    def _get_deb_hash(self, name: str, version: str, arch: str) -> Optional[str]:
+        try:
+            result = run(
+                Apt.cmd(self.context, "apt") + ["show", "--full", f"{name}={version}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                sandbox=Apt.sandbox(self.context, apivfs=False),
+                env=Apt.finalize_environment(self.context),  # this is for APT_CONFIG
+            )
+            match = re.search(r"^SHA256:\s*([a-fA-F0-9]+)", str(result.stdout.strip()), re.MULTILINE)
+            return match.group(1) if match else None
+
+        except Exception as e:
+            logging.warning("Manually parsing Packages for %s: %s", name, e)
+
+            x = self.context.metadata_dir / "lib/apt/lists"
+            result = run(
+                [
+                    "awk",
+                    "-v",
+                    f"name={name}",
+                    r'BEGIN{RS=""} index($0, "Package: " name "\n") == 1 {print; print ""}',
+                    *x.glob("*_Packages"),
+                ],
+                stdout=subprocess.PIPE,
+                sandbox=self.context.sandbox(options=["--ro-bind", x, x]),
+            )
+            match = re.search(
+                rf"Architecture:\s*{re.escape(arch)}.*?SHA256:\s*([a-fA-F0-9]+)",
+                result.stdout.strip(),
+                re.DOTALL,
+            )
+            return match.group(1) if match else None
+
     def need_source_info(self) -> bool:
         return ManifestFormat.changelog in self.context.config.manifest_format
 
@@ -89,7 +166,7 @@ class Manifest:
                 "--root=/buildroot",
                 "--query",
                 "--all",
-                "--queryformat", r"%{NEVRA}\t%{SOURCERPM}\t%{NAME}\t%{ARCH}\t%{LONGSIZE}\t%{INSTALLTIME}\n",
+                "--queryformat", r"%{NEVRA}\t%{SOURCERPM}\t%{NAME}\t%{ARCH}\t%{LONGSIZE}\t%{INSTALLTIME}\t%{LICENSE}\t%{SHA256HEADER}\t%{URL}\t%{PACKAGER}\t%{VENDOR}\n",
             ],
             stdout=subprocess.PIPE,
             sandbox=(
@@ -100,7 +177,9 @@ class Manifest:
         packages = sorted(c.stdout.splitlines())
 
         for package in packages:
-            nevra, srpm, name, arch, size, installtime = package.split("\t")
+            nevra, srpm, name, arch, size, installtime, license, sha256header, url, packager, vendor = (
+                package.split("\t")
+            )
 
             assert nevra.startswith(f"{name}-")
             evra = nevra.removeprefix(f"{name}-")
@@ -122,7 +201,31 @@ class Manifest:
             ):
                 continue
 
-            manifest = PackageManifest("rpm", name, evr, arch, int(size))
+            d = run(
+                [
+                    "rpm",
+                    "--root=/buildroot",
+                    "-qR",
+                    name,
+                ],
+                stdout=subprocess.PIPE,
+                sandbox=(self.context.sandbox(options=["--ro-bind", self.context.root, "/buildroot"])),
+            )
+
+            manifest = PackageManifest(
+                "rpm",
+                name,
+                evr,
+                arch,
+                int(size),
+                licenses=license.split(" AND "),
+                hash=sha256header,
+                homepage=url if url else None,
+                maintainer=packager or vendor or None,
+                dependencies=list(
+                    set([dependency.strip() for dependency in d.stdout.splitlines() if dependency.strip()])
+                ),
+            )
             self.packages.append(manifest)
 
             if not self.need_source_info():
@@ -154,7 +257,7 @@ class Manifest:
                 "dpkg-query",
                 "--admindir=/buildroot/var/lib/dpkg",
                 "--show",
-                "--showformat", r"${Package}\t${source:Package}\t${Version}\t${Architecture}\t${Installed-Size}\t${db-fsys:Last-Modified}\n",  # noqa: E501
+                "--showformat", r"${Package}\t${source:Package}\t${Version}\t${Architecture}\t${Installed-Size}\t${db-fsys:Last-Modified}\t${Depends}\t${Pre-Depends}\t${Homepage}\t${Maintainer}\n",  # noqa: E501
             ],
             stdout=subprocess.PIPE,
             sandbox=self.context.sandbox(options=["--ro-bind", self.context.root, "/buildroot"]),
@@ -163,7 +266,9 @@ class Manifest:
         packages = sorted(c.stdout.splitlines())
 
         for package in packages:
-            name, source, version, arch, size, installtime = package.split("\t")
+            name, source, version, arch, size, installtime, depends, pre_depends, homepage, maintainer = (
+                package.split("\t")
+            )
 
             # dpkg records the size in KBs, the field is optional db-fsys:Last-Modified is not available in
             # very old dpkg, so just skip creating the manifest for sysext when building on very old
@@ -175,7 +280,23 @@ class Manifest:
             if self.context.config.base_trees and install_timestamp < self._init_timestamp:
                 continue
 
-            manifest = PackageManifest("deb", name, version, arch, int(size or 0) * 1024)
+            manifest = PackageManifest(
+                "deb",
+                name,
+                version,
+                arch,
+                int(size or 0) * 1024,
+                hash=self._get_deb_hash(name, version, arch),
+                dependencies=list(
+                    set([dependency.strip() for dependency in depends.split(",") if dependency.strip()])
+                ),
+                pre_dependencies=[
+                    dependency.strip() for dependency in pre_depends.split(",") if dependency.strip()
+                ],
+                homepage=homepage or None,
+                maintainer=maintainer or None,
+                licenses=self._get_deb_package_licenses(name),
+            )
             self.packages.append(manifest)
 
             if not self.need_source_info():
@@ -203,8 +324,27 @@ class Manifest:
         packages = sorted((self.context.root / "var/lib/pacman/local").glob("*/desc"))
 
         for desc in packages:
-            name, version, source, arch = Pacman.parse_pkg_desc(desc)
-            package = PackageManifest("pkg", name, version, arch, 0)
+            name, version, source, arch, size, url, packager, licenses, depends = Pacman.parse_pkg_desc(desc)
+            result = Pacman.invoke(
+                self.context,
+                "--sync",
+                ["--print-format=%h", "-dd", f"{name}={version}"],
+                stdout=subprocess.PIPE,
+            )
+            hash = result.stdout.strip()
+
+            package = PackageManifest(
+                "pkg",
+                name,
+                version,
+                arch,
+                int(size) if size else 0,
+                hash=hash,
+                homepage=url,
+                maintainer=packager,
+                licenses=[i for license in licenses for i in license.split(" AND ")] or None,
+                dependencies=depends or None,
+            )
             self.packages.append(package)
 
             source_package = self.source_packages.get(source)

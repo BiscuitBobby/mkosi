@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
 import dataclasses
+import itertools
 import shutil
 import subprocess
 import textwrap
@@ -324,8 +325,10 @@ class Pacman(PackageManager):
         shutil.move(context.repository / "mkosi.db.tar", context.metadata_dir / "lib/pacman/sync/mkosi.db")
 
     @classmethod
-    def parse_pkg_desc(cls, path: Path) -> tuple[str, str, str, str]:
-        name = version = base = arch = ""
+    def parse_pkg_desc(cls, path: Path) -> tuple[str, str, str, str, str, str, str, list[str], list[str]]:
+        name = version = base = arch = size = url = packager = ""
+        licenses: list[str] = []
+        depends: list[str] = []
 
         with path.open() as desc:
             for line in desc:
@@ -338,6 +341,16 @@ class Pacman(PackageManager):
                     base = next(desc).strip()
                 elif line == "%ARCH%":
                     arch = next(desc).strip()
-                    break
+                elif line == "%SIZE%":
+                    size = next(desc).strip()
+                elif line == "%URL%":
+                    url = next(desc).strip()
+                elif line == "%PACKAGER%":
+                    packager = next(desc).strip()
+                # These have one value per line and are terminated by an empty line.
+                elif line == "%LICENSE%":
+                    licenses = list(itertools.takewhile(bool, (s.strip() for s in desc)))
+                elif line == "%DEPENDS%":
+                    depends = list(itertools.takewhile(bool, (s.strip() for s in desc)))
 
-        return name, version, base, arch
+        return name, version, base, arch, size, url, packager, licenses, depends
