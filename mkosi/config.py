@@ -276,6 +276,7 @@ class OutputFormat(StrEnum):
 
 class ManifestFormat(StrEnum):
     json = enum.auto()  # the standard manifest in json format
+    sbom = enum.auto()  # software bill of materials in json format
     changelog = enum.auto()  # human-readable text file with package changelogs
 
 
@@ -2121,6 +2122,7 @@ class Config:
 
     output_format: OutputFormat
     manifest_format: list[ManifestFormat]
+    manifest_output: Optional[str]
     output: str
     output_extension: str
     output_size: Optional[int]
@@ -2462,11 +2464,15 @@ class Config:
 
     @property
     def output_manifest(self) -> str:
-        return f"{self.output}.manifest"
+        return self.manifest_output or f"{self.output}.manifest"
 
     @property
     def output_changelog(self) -> str:
-        return f"{self.output}.changelog"
+        return self.manifest_output or f"{self.output}.changelog"
+
+    @property
+    def output_cdx_json(self) -> str:
+        return self.manifest_output or f"{self.output}.cdx.json"
 
     @property
     def output_tar(self) -> str:
@@ -2504,6 +2510,7 @@ class Config:
             self.output_signature,
             self.output_manifest,
             self.output_changelog,
+            self.output_cdx_json,
             self.output_tar,
             self.output_efinvramstate,
             self.output_tpmstate,
@@ -2936,6 +2943,15 @@ SETTINGS: list[ConfigSetting[Any]] = [
         section="Output",
         parse=config_make_list_parser(parse=make_enum_parser(ManifestFormat)),
         help="Manifest Format",
+    ),
+    ConfigSetting(
+        dest="manifest_output",
+        metavar="NAME",
+        section="Output",
+        parse=config_make_filename_parser(
+            "ManifestOutput= or --manifest-output= requires a filename with no path components."
+        ),
+        help="Manifest output name",
     ),
     ConfigSetting(
         dest="output",
@@ -5919,6 +5935,7 @@ def summary(config: Config) -> str:
     {bold("OUTPUT")}:
                       Output Format: {config.output_format}
                    Manifest Formats: {maniformats}
+                    Manifest Output: {none_to_default(config.manifest_output)}
                              Output: {bold(config.output_with_compression)}
                         Output Size: {format_bytes_or_none(config.output_size)}
                         Compression: {config.compress_output}

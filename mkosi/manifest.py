@@ -7,7 +7,10 @@ import logging
 import re
 import subprocess
 import textwrap
+import uuid
+from collections import defaultdict
 from typing import IO, Any, Optional
+from urllib.parse import quote
 
 from mkosi.config import ManifestFormat, OutputFormat
 from mkosi.context import Context
@@ -17,6 +20,16 @@ from mkosi.installer.pacman import Pacman
 from mkosi.log import complete_step
 from mkosi.run import run
 from mkosi.util import read_env_file
+
+
+def purl_it(type: str, namespace: str, name: str, version: str, arch: dict[str, str]) -> str:
+    purl = f"pkg:{type.lower()}/{quote(namespace.lower(), safe=':')}/{quote(name, safe=':')}"
+    if version:
+        purl += f"@{quote(version, safe=':')}"
+    q = {k.lower(): v for k, v in arch.items() if v}  # empty value == absent, per spec
+    if q:
+        purl += "?" + "&".join(f"{k}={quote(q[k], safe=':')}" for k in sorted(q))
+    return purl
 
 
 @dataclasses.dataclass
@@ -34,7 +47,6 @@ class PackageManifest:
     size: int
     hash: Optional[str] = None
     dependencies: Optional[list[str]] = None
-    pre_dependencies: Optional[list[str]] = None
     homepage: Optional[str] = None
     maintainer: Optional[str] = None
     licenses: Optional[list[str]] = None
@@ -166,7 +178,7 @@ class Manifest:
                 "--root=/buildroot",
                 "--query",
                 "--all",
-                "--queryformat", r"%{NEVRA}\t%{SOURCERPM}\t%{NAME}\t%{ARCH}\t%{LONGSIZE}\t%{INSTALLTIME}\t%{LICENSE}\t%{SHA256HEADER}\t%{URL}\t%{PACKAGER}\t%{VENDOR}\n",
+                "--queryformat", r"%{NEVRA}\t%{SOURCERPM}\t%{NAME}\t%{ARCH}\t%{LONGSIZE}\t%{INSTALLTIME}\t%{LICENSE}\t%{SHA256HEADER}\t%{URL}\t%{PACKAGER}\t%{VENDOR}\n",  # noqa: E501
             ],
             stdout=subprocess.PIPE,
             sandbox=(
@@ -288,11 +300,11 @@ class Manifest:
                 int(size or 0) * 1024,
                 hash=self._get_deb_hash(name, version, arch),
                 dependencies=list(
-                    set([dependency.strip() for dependency in depends.split(",") if dependency.strip()])
+                    set(
+                        [dependency.strip() for dependency in depends.split(",") if dependency.strip()]
+                        + [dependency.strip() for dependency in pre_depends.split(",") if dependency.strip()]
+                    )
                 ),
-                pre_dependencies=[
-                    dependency.strip() for dependency in pre_depends.split(",") if dependency.strip()
-                ],
                 homepage=homepage or None,
                 maintainer=maintainer or None,
                 licenses=self._get_deb_package_licenses(name),
@@ -392,6 +404,100 @@ class Manifest:
 
     def write_json(self, out: IO[str]) -> None:
         json.dump(self.as_dict(), out, indent=2)
+
+    def write_sbom(self, out: IO[str]) -> None:
+
+        content = self.as_dict()
+
+        sbom: dict[str, Any] = {}
+        sbom["components"] = []
+        sbom["metadata"] = {}
+        sbom["metadata"]["tools"] = {}
+        sbom["metadata"]["tools"]["components"] = []
+        root = {
+            "bom-ref": content["config"]["name"],
+            "name": content["config"]["name"],
+            "properties": [
+                {"name": "architecture", "value": content["config"]["architecture"]},
+                {"name": "distribution", "value": content["config"]["distribution"]},
+                {"name": "output_format", "value": content["config"]["output_format"]},
+            ],
+            "type": "operating-system",
+            "version": content["config"]["release"],
+        }
+        sbom["metadata"]["component"] = root
+
+        components_by_name = defaultdict(list)
+        packages_and_components = []
+        for package in content["packages"]:
+            name = package["name"]
+            version = package["version"]
+            arch = package["architecture"]
+            url = package["homepage"]
+
+            # purl type for arch is alpm, not pkg
+            type = "alpm" if package["type"] == "pkg" else package["type"]
+
+            component = {
+                "bom-ref": f"{name}@{version}:{arch}",
+                "type": "library",
+                "name": name,
+                "version": version,
+                "group": "packages",
+                "hashes": [{"alg": "SHA-256", "content": package["hash"]}] if package["hash"] else None,
+                "licenses": [{"license": {"name": i}} for i in (package["licenses"] or [None]) if i],
+                "supplier": {"name": package["maintainer"]} if package["maintainer"] else None,
+                "purl": purl_it(type, content["config"]["distribution"], name, version, {"arch": arch}),
+            }
+
+            if url:
+                component["externalReferences"] = [{"type": "website", "url": url}]
+
+            sbom["components"].append(component)
+            components_by_name[name].append((package, component))
+            packages_and_components.append((package, component))
+
+        sbom["dependencies"] = []
+        ind = ["all", "noarch", "any"]
+        for package, component in packages_and_components:
+            resolved = {}
+            for i in package.get("dependencies") or []:
+                matches = {}
+                for alternative in i.split(" | "):
+                    # avoid version info like "package (>= 1)", "package >= 1"
+                    name = re.split(r" \(|\s*[<>=]", alternative, maxsplit=1)[0].strip()
+
+                    if any(j in name for j in " :[]<>"):
+                        continue
+
+                    for installed, k in components_by_name.get(name, []):
+                        if (
+                            package["architecture"] != installed["architecture"]
+                            and package["architecture"] not in ind
+                            and installed["architecture"] not in ind
+                        ):
+                            continue
+                        matches[k["bom-ref"]] = k
+
+                if len(matches) == 1:
+                    resolved.update(matches)
+
+            sbom["dependencies"].append(
+                {
+                    "ref": component["bom-ref"],
+                    "dependsOn": list(resolved.keys()),
+                }
+            )
+        sbom["dependencies"].extend(
+            [{"ref": root["bom-ref"], "dependsOn": [i["bom-ref"] for i in sbom["components"]]}]
+        )
+        sbom["serialNumber"] = f"urn:uuid:{uuid.uuid4()}"
+        sbom["version"] = 1
+        sbom["$schema"] = "http://cyclonedx.org/schema/bom-1.5.schema.json"
+        sbom["bomFormat"] = "CycloneDX"
+        sbom["specVersion"] = "1.5"
+
+        json.dump(sbom, out, indent=2)
 
     def write_package_report(self, out: IO[str]) -> None:
         """Create a human-readable report about packages

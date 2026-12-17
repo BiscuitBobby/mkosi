@@ -2703,6 +2703,11 @@ def save_manifest(context: Context, manifest: Optional[Manifest]) -> None:
             with complete_step(f"Saving report {context.config.output_changelog}"):
                 with open(context.staging / context.config.output_changelog, "w") as f:
                     manifest.write_package_report(f)
+
+        if ManifestFormat.sbom in context.config.manifest_format:
+            with complete_step(f"Saving sbom {context.config.output_cdx_json}"):
+                with open(context.staging / context.config.output_cdx_json, "w") as f:
+                    manifest.write_sbom(f)
     elif context.config.base_trees and context.config.distribution.installer.package_type() in (
         PackageType.rpm,
         PackageType.deb,
@@ -2713,6 +2718,8 @@ def save_manifest(context: Context, manifest: Optional[Manifest]) -> None:
             outputs += [context.config.output_manifest]
         if ManifestFormat.changelog in context.config.manifest_format:
             outputs += [context.config.output_changelog]
+        if ManifestFormat.sbom in context.config.manifest_format:
+            outputs += [context.config.output_cdx_json]
 
         logging.warning(
             f"No packages were recorded, so {' and '.join(outputs)} will not be written. "

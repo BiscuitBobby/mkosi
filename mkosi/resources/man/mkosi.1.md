@@ -650,7 +650,8 @@ boolean argument: either `1`, `yes`, or `true` to enable, or `0`, `no`,
 `ManifestFormat=`, `--manifest-format=`
 :   The manifest format type or types to generate. A comma-delimited
     list consisting of `json` (the standard JSON output format that
-    describes the packages installed), `changelog` (a human-readable
+    describes the packages installed), `sbom` (a CDX JSON inventory of
+    every installed package and dependency), `changelog` (a human-readable
     text format designed for diffing). By default no manifest is
     generated.
 

@@ -279,6 +279,7 @@ def test_config() -> None:
                 "json",
                 "changelog"
             ],
+            "ManifestOutput": "sbom",
             "MaxMem": 123,
             "MicrocodeHost": true,
             "MinimumVersion": "123",
@@ -549,6 +550,7 @@ def test_config() -> None:
         umask=None,
         make_initrd=False,
         manifest_format=[ManifestFormat.json, ManifestFormat.changelog],
+        manifest_output="sbom",
         maxmem=123,
         microcode_host=True,
         devicetrees=["freescale/imx8mm-verdin-nonwifi-dev.dtb"],
